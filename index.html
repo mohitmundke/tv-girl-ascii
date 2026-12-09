@@ -23,32 +23,43 @@
     bottom: 14px;
     right: 14px;
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 8px;
-    opacity: 0.28;
+    opacity: 0.36;
     transition: opacity 0.25s ease;
   }
-  .controls:hover { opacity: 1; }
+  .controls:hover, .controls.music-idle { opacity: 0.86; }
   .btn {
     appearance: none;
     border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(12, 12, 18, 0.82);
+    background: rgba(12, 12, 18, 0.84);
     color: #e2e6f2;
     font-family: inherit;
     font-size: 11px;
     padding: 5px 11px;
     border-radius: 999px;
     cursor: pointer;
+    transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
   }
   .btn:hover { border-color: rgba(255, 255, 255, 0.45); }
+  .btn.playing {
+    border-color: rgba(255, 76, 152, 0.65);
+    background: rgba(255, 62, 138, 0.18);
+    color: #ffffff;
+  }
   input[type="file"] { display: none; }
 </style>
 </head>
 <body>
   <canvas id="ascii"></canvas>
-  <div class="controls">
-    <button class="btn" id="modeBtn">Pink &amp; Blue</button>
-    <button class="btn" id="pauseBtn">Pause</button>
-    <label class="btn" for="fileIn">Image</label>
+  <div class="controls music-idle" id="controlsBar">
+    <button class="btn" id="musicBtn" title="Toggle background music [M]">♪ Music: Off</button>
+    <label class="btn" for="songIn" title="Load your own Lovers Rock MP3/WAV clip">Song</label>
+    <input type="file" id="songIn" accept="audio/*" />
+    <button class="btn" id="modeBtn" title="Switch color palette [C]">Pink &amp; Blue</button>
+    <button class="btn" id="pauseBtn" title="Play / Pause animation [Space]">Pause</button>
+    <label class="btn" for="fileIn" title="Load a custom image">Image</label>
     <input type="file" id="fileIn" accept="image/*" />
   </div>
 
@@ -71,6 +82,9 @@
   const glowCanvas = document.createElement("canvas");
   const glowCtx = glowCanvas.getContext("2d");
 
+  const controlsBar = document.getElementById("controlsBar");
+  const musicBtn = document.getElementById("musicBtn");
+  const songIn = document.getElementById("songIn");
   const modeBtn = document.getElementById("modeBtn");
   const pauseBtn = document.getElementById("pauseBtn");
   const fileIn = document.getElementById("fileIn");
@@ -91,6 +105,289 @@
     return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
   }
 
+  // --- Background Music Engine (local lovers-rock.mp3 / picked file / dreamy lo-fi synth) ---
+  let audioCtx = null;
+  let masterGain = null;
+  let analyser = null;
+  let freqData = null;
+  let musicOn = false;
+  let musicSourceType = "synth"; // "track" | "synth"
+  let customAudio = null;
+  let customMediaNode = null;
+  let trackLabel = "lovers-rock.mp3";
+  let checkedBundledTrack = false;
+  let synthTimer = null;
+  let vinylSource = null;
+  let delayNode = null;
+
+  function ensureAudioCtx() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 64;
+      freqData = new Uint8Array(analyser.frequencyBinCount);
+
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.0001;
+
+      // Soft tape delay for dreamy nostalgia
+      delayNode = audioCtx.createDelay(1.0);
+      delayNode.delayTime.value = 0.37;
+      const fb = audioCtx.createGain();
+      fb.gain.value = 0.28;
+      const wetFilter = audioCtx.createBiquadFilter();
+      wetFilter.type = "lowpass";
+      wetFilter.frequency.value = 1100;
+      delayNode.connect(wetFilter);
+      wetFilter.connect(fb);
+      fb.connect(delayNode);
+      wetFilter.connect(masterGain);
+
+      masterGain.connect(analyser);
+      analyser.connect(audioCtx.destination);
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume();
+    }
+  }
+
+  function startVinylTexture() {
+    if (!audioCtx || vinylSource) return;
+    const len = audioCtx.sampleRate * 3;
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const ch = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      last = (last + 0.03 * white) / 1.03;
+      const pop = Math.random() < 0.00035 ? (Math.random() - 0.5) * 0.45 : 0;
+      ch[i] = last * 0.45 + pop;
+    }
+    vinylSource = audioCtx.createBufferSource();
+    vinylSource.buffer = buf;
+    vinylSource.loop = true;
+
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 1300;
+    bp.Q.value = 0.7;
+
+    const vg = audioCtx.createGain();
+    vg.gain.value = 0.045;
+    vinylSource.connect(bp);
+    bp.connect(vg);
+    vg.connect(masterGain);
+    vinylSource.start();
+  }
+
+  function stopVinylTexture() {
+    if (vinylSource) {
+      try { vinylSource.stop(); } catch (_) {}
+      vinylSource.disconnect();
+      vinylSource = null;
+    }
+  }
+
+  function triggerSynthBar(chord, melodyNote, durSec) {
+    if (!audioCtx || !musicOn || musicSourceType !== "synth") return;
+    const now = audioCtx.currentTime;
+
+    // Warm tape-wobble Rhodes chord
+    chord.forEach((freq, idx) => {
+      const osc = audioCtx.createOscillator();
+      const lfo = audioCtx.createOscillator();
+      const lfoGain = audioCtx.createGain();
+      const lpf = audioCtx.createBiquadFilter();
+      const gain = audioCtx.createGain();
+
+      osc.type = idx === 0 ? "sine" : "triangle";
+      osc.frequency.setValueAtTime(freq, now);
+      osc.detune.setValueAtTime((idx - 1.5) * 7, now);
+
+      lfo.frequency.setValueAtTime(0.45 + idx * 0.05, now);
+      lfoGain.gain.setValueAtTime(6.5, now);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.detune);
+
+      lpf.type = "lowpass";
+      lpf.frequency.setValueAtTime(idx === 0 ? 420 : 920, now);
+
+      const peak = idx === 0 ? 0.14 : 0.068;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(peak, now + 0.14);
+      gain.gain.exponentialRampToValueAtTime(peak * 0.65, now + durSec - 0.55);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + durSec);
+
+      osc.connect(lpf);
+      lpf.connect(gain);
+      gain.connect(masterGain);
+      if (idx > 0) gain.connect(delayNode);
+
+      osc.start(now);
+      lfo.start(now);
+      osc.stop(now + durSec + 0.06);
+      lfo.stop(now + durSec + 0.06);
+    });
+
+    // Sparse bell-like nostalgic top melody note
+    if (melodyNote) {
+      const t0 = now + durSec * 0.38;
+      const mOsc = audioCtx.createOscillator();
+      const mGain = audioCtx.createGain();
+      mOsc.type = "sine";
+      mOsc.frequency.setValueAtTime(melodyNote, t0);
+      mGain.gain.setValueAtTime(0.0001, t0);
+      mGain.gain.exponentialRampToValueAtTime(0.055, t0 + 0.05);
+      mGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.35);
+      mOsc.connect(mGain);
+      mGain.connect(delayNode);
+      mGain.connect(masterGain);
+      mOsc.start(t0);
+      mOsc.stop(t0 + 1.4);
+    }
+  }
+
+  function startSynthLoop() {
+    ensureAudioCtx();
+    const now = audioCtx.currentTime;
+    masterGain.gain.cancelScheduledValues(now);
+    masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), now);
+    masterGain.gain.exponentialRampToValueAtTime(0.42, now + 0.45);
+    startVinylTexture();
+
+    // Dreamy Abmaj7 -> Fm7 -> Ebmaj7 -> Dbmaj7 indie progression
+    const progression = [
+      { chord: [103.83, 207.65, 261.63, 311.13, 392.00], note: 622.25 }, // Abmaj7 + Eb5
+      { chord: [87.31,  174.61, 207.65, 261.63, 311.13], note: 523.25 }, // Fm7    + C5
+      { chord: [77.78,  155.56, 196.00, 233.08, 293.66], note: 466.16 }, // Ebmaj7 + Bb4
+      { chord: [69.30,  138.59, 174.61, 207.65, 261.63], note: 415.30 }, // Dbmaj7 + Ab4
+    ];
+    let step = 0;
+    const barSec = 2.5;
+    const tick = () => {
+      if (!musicOn || musicSourceType !== "synth") return;
+      const item = progression[step % progression.length];
+      triggerSynthBar(item.chord, item.note, barSec);
+      step++;
+    };
+    tick();
+    synthTimer = setInterval(tick, barSec * 1000);
+  }
+
+  function stopSynthLoop() {
+    if (synthTimer) {
+      clearInterval(synthTimer);
+      synthTimer = null;
+    }
+    stopVinylTexture();
+    if (audioCtx && masterGain) {
+      const now = audioCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), now);
+      masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+    }
+  }
+
+  function updateMusicButton() {
+    controlsBar.classList.toggle("music-idle", !musicOn);
+    musicBtn.classList.toggle("playing", musicOn);
+    if (!musicOn) {
+      musicBtn.textContent = "♪ Music: Off";
+    } else if (musicSourceType === "track") {
+      const shortName = trackLabel.length > 18 ? trackLabel.slice(0, 15) + "..." : trackLabel;
+      musicBtn.textContent = `♪ ${shortName}`;
+    } else {
+      musicBtn.textContent = "♪ Synth: On";
+    }
+  }
+
+  function startTrackAudio(audioEl) {
+    if (location.protocol !== "file:" && !customMediaNode) {
+      customMediaNode = audioCtx.createMediaElementSource(audioEl);
+      customMediaNode.connect(analyser);
+    }
+    audioEl.volume = 0.78;
+    return audioEl.play();
+  }
+
+  function startMusic() {
+    ensureAudioCtx();
+    musicOn = true;
+
+    if (musicSourceType === "track" && customAudio) {
+      startTrackAudio(customAudio).catch(() => {
+        musicSourceType = "synth";
+        startSynthLoop();
+        updateMusicButton();
+      });
+      updateMusicButton();
+      return;
+    }
+
+    if (!checkedBundledTrack) {
+      checkedBundledTrack = true;
+      const candidate = new Audio("lovers-rock.mp3");
+      candidate.loop = true;
+      let settled = false;
+
+      const fallback = () => {
+        if (settled || !musicOn) return;
+        settled = true;
+        musicSourceType = "synth";
+        startSynthLoop();
+        updateMusicButton();
+      };
+
+      const timer = setTimeout(fallback, 450);
+      candidate.addEventListener("canplay", () => {
+        if (settled || !musicOn) return;
+        settled = true;
+        clearTimeout(timer);
+        customAudio = candidate;
+        musicSourceType = "track";
+        trackLabel = "lovers-rock.mp3";
+        startTrackAudio(customAudio).catch(fallback);
+        updateMusicButton();
+      }, { once: true });
+      candidate.addEventListener("error", () => {
+        clearTimeout(timer);
+        fallback();
+      }, { once: true });
+      candidate.load();
+      updateMusicButton();
+      return;
+    }
+
+    musicSourceType = "synth";
+    startSynthLoop();
+    updateMusicButton();
+  }
+
+  function stopMusic() {
+    musicOn = false;
+    if (customAudio && !customAudio.paused) {
+      customAudio.pause();
+    }
+    stopSynthLoop();
+    updateMusicButton();
+  }
+
+  function toggleMusic() {
+    if (musicOn) stopMusic();
+    else startMusic();
+  }
+
+  function getAudioEnergy() {
+    if (!musicOn || !analyser || !freqData) return 0;
+    analyser.getByteFrequencyData(freqData);
+    let sum = 0;
+    const bins = Math.min(10, freqData.length);
+    for (let i = 0; i < bins; i++) sum += freqData[i];
+    return (sum / (bins * 255)) * 0.16;
+  }
+
+  // --- Image Preprocessing & ASCII Rendering ---
   function prepareImage(imgEl) {
     const iw = imgEl.naturalWidth || imgEl.width;
     const ih = imgEl.naturalHeight || imgEl.height;
@@ -240,6 +537,7 @@
     const sc = 1.0 + 0.014 * br;
     const cx = CHEST[0] * workW, cy = CHEST[1] * workH;
     const nx = NECK[0] * workW, ny = NECK[1] * workH;
+    const audioPulse = getAudioEnergy();
     const lp = (redMode ? 0.14 : 0.22) * Math.sin((TAU * 2 * t) / DURATION);
     const src = redMode ? rawBuf : pbBuf;
 
@@ -263,11 +561,11 @@
       const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
       const i00 = y0 * workW + x0, i10 = y0 * workW + x1, i01 = y1 * workW + x0, i11 = y1 * workW + x1;
 
-      let mul = 1 + lp;
+      let mul = 1 + lp + audioPulse;
       if (!redMode) {
         const pk = pinkMask[i00] * w00 + pinkMask[i10] * w10 + pinkMask[i01] * w01 + pinkMask[i11] * w11;
         const bl = blueMask[i00] * w00 + blueMask[i10] * w10 + blueMask[i01] * w01 + blueMask[i11] * w11;
-        mul = 1 + lp * pk - lp * bl;
+        mul = 1 + lp * pk - lp * bl + audioPulse;
       }
       const o = k * 3, p00 = i00 * 3, p10 = i10 * 3, p01 = i01 * 3, p11 = i11 * 3;
       sampleRGB[o]     = Math.min(1.25, (src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11) * mul);
@@ -309,7 +607,7 @@
     glowCtx.filter = "none";
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.28;
+    ctx.globalAlpha = 0.28 + audioPulse * 0.45;
     ctx.drawImage(glowCanvas, 0, 0, pw, ph);
     ctx.restore();
   }
@@ -322,14 +620,38 @@
     requestAnimationFrame(loop);
   }
 
+  // Controls & keyboard shortcuts
+  musicBtn.addEventListener("click", toggleMusic);
+
+  songIn.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    stopMusic();
+    ensureAudioCtx();
+    if (!customAudio) {
+      customAudio = new Audio();
+      customAudio.loop = true;
+    }
+    if (!customMediaNode) {
+      customMediaNode = audioCtx.createMediaElementSource(customAudio);
+      customMediaNode.connect(analyser);
+    }
+    customAudio.src = URL.createObjectURL(file);
+    musicSourceType = "track";
+    trackLabel = file.name;
+    startMusic();
+  });
+
   modeBtn.addEventListener("click", () => {
     redMode = !redMode;
     modeBtn.textContent = redMode ? "Original Red" : "Pink & Blue";
   });
+
   pauseBtn.addEventListener("click", () => {
     paused = !paused;
     pauseBtn.textContent = paused ? "Play" : "Pause";
   });
+
   fileIn.addEventListener("change", (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -341,6 +663,15 @@
     };
     reader.readAsDataURL(file);
   });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT") return;
+    const k = e.key.toLowerCase();
+    if (k === "m") toggleMusic();
+    else if (k === "c") modeBtn.click();
+    else if (k === " ") { e.preventDefault(); pauseBtn.click(); }
+  });
+
   window.addEventListener("resize", rebuildGrid);
 
   const im = new Image();
